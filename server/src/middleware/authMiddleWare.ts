@@ -1,25 +1,31 @@
-import * as admin from 'firebase-admin'; 
-import { Request, Response, NextFunction } from 'express';
+import * as admin from "firebase-admin";
+import { Request, Response, NextFunction } from "express";
 
-export interface AuthentucatedRequestCheck extends Request {
-    user?: admin.auth.DecodedIdToken;
+export interface AuthenticatedRequest extends Request {
+  user?: admin.auth.DecodedIdToken;
 }
 
-export const protect = async (req: AuthentucatedRequestCheck, res: Response, next: NextFunction) => {
-    let token;
+export const protect = async (
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+) => {
+  const authHeader = req.headers.authorization;
 
-    if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
-        try {
-            token = req.headers.authorization.split(' ')[1];
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return res.status(401).json({ message: "Not authorized, no token." });
+  }
 
-            req.user = await admin.auth().verifyIdToken(token);
-            
-            next();
-        } catch (error) {
-            console.error('Error while verifying Firebase ID token:', error);
-            return res.status(401).json({ message: 'Not authorized, token failed' });
-        }
-    } else {
-        return res.status(401).json({ message: 'Not authorized, no token' });
-    }
+  const token = authHeader.slice(7).trim();
+  if (!token) {
+    return res.status(401).json({ message: "Not authorized, empty token." });
+  }
+
+  try {
+    req.user = await admin.auth().verifyIdToken(token);
+    return next();
+  } catch (error) {
+    console.error("Error verifying Firebase ID token:", error);
+    return res.status(401).json({ message: "Not authorized, token invalid." });
+  }
 };

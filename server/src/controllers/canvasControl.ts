@@ -1,17 +1,68 @@
 import { Request, Response } from "express";
-import { User } from "../models/userModal";
-import { Canvas } from "../models/canvaModel";
-import { firestoreDb } from "..";
+import * as admin from "firebase-admin";
 import crypto from "crypto";
+import { User } from "../models/userModel";
+import { Canvas } from "../models/canvasModel";
+import { firestoreDb } from "..";
+
+const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+const generateInviteToken = () => ({
+  inviteToken: crypto.randomBytes(32).toString("hex"),
+  inviteTokenExpiresAt: new Date(Date.now() + INVITE_TTL_MS),
+});
+
+const timingSafeEqualString = (a: string, b: string): boolean => {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+};
+
+const syncCanvasAccessToFirestore = async (
+  canvasId: string,
+  ownerUid: string,
+  collaboratorUids: string[]
+) => {
+  await firestoreDb
+    .collection("canvases")
+    .doc(canvasId)
+    .set(
+      {
+        ownerUid,
+        collaboratorUids: Array.from(new Set(collaboratorUids)),
+      },
+      { merge: true }
+    );
+};
+
+const sendUserNotification = async (
+  recipientFirebaseUid: string,
+  payload: {
+    type: "request_approved" | "request_declined" | "canvas_deleted";
+    canvasId: string;
+    canvasName: string;
+    message: string;
+  }
+) => {
+  await firestoreDb
+    .collection("users")
+    .doc(recipientFirebaseUid)
+    .collection("notifications")
+    .add({
+      ...payload,
+      createdAt: Date.now(),
+    });
+};
 
 export const createCanvas = async (req: Request, res: Response) => {
   try {
-    const { name } = req.body;
-
+    const { name } = req.body as { name?: string };
     const firebaseUid = req.user!.uid;
 
-    const user = await User.findOne({ firebaseUid }); //this is for auth check
-
+    const user = await User.findOne({ firebaseUid });
     if (!user) {
       return res
         .status(404)
@@ -19,118 +70,165 @@ export const createCanvas = async (req: Request, res: Response) => {
     }
 
     const canvasName = name || "Untitled Canvas";
-
-    const inviteToken = crypto.randomBytes(16).toString("hex");
+    const { inviteToken, inviteTokenExpiresAt } = generateInviteToken();
 
     const newCanvas = await Canvas.create({
-      name: canvasName ,
+      name: canvasName,
       owner: user._id,
       collaborators: [user._id],
-      inviteToken: inviteToken,
-    });
-    const canvasDocRef = firestoreDb
-      .collection("canvases")
-      .doc(newCanvas._id.toString());
-    await canvasDocRef.set({
-      name: canvasName,
-      ownerId: user._id.toString(),
-      activeUsers: {},
-      createdAt: new Date(),
+      inviteToken,
+      inviteTokenExpiresAt,
     });
 
-    await canvasDocRef
-      .collection("nodes")
-      .doc("_init")
-      .set({ initialized: true });
-    await canvasDocRef
-      .collection("edges")
-      .doc("_init")
-      .set({ initialized: true });
-    await canvasDocRef
-      .collection("pendingRequests")
-      .doc("_init")
-      .set({ initialized: true });
-    // console.log("Firestore document created successfully.");
+    const canvasId = newCanvas._id.toString();
+    const canvasDocRef = firestoreDb.collection("canvases").doc(canvasId);
 
-    res.status(201).json(newCanvas);
+    try {
+      await canvasDocRef.set({
+        name: canvasName,
+        ownerId: user._id.toString(),
+        ownerUid: user.firebaseUid,
+        collaboratorUids: [user.firebaseUid],
+        createdAt: new Date(),
+      });
+
+      await Promise.all([
+        canvasDocRef.collection("nodes").doc("_init").set({ initialized: true }),
+        canvasDocRef.collection("edges").doc("_init").set({ initialized: true }),
+        canvasDocRef
+          .collection("pendingRequests")
+          .doc("_init")
+          .set({ initialized: true }),
+      ]);
+    } catch (firestoreError) {
+      await Canvas.findByIdAndDelete(newCanvas._id).catch(() => {});
+      throw firestoreError;
+    }
+
+    return res.status(201).json({
+      _id: newCanvas._id,
+      name: newCanvas.name,
+      owner: { _id: user._id, firebaseUid: user.firebaseUid },
+      collaborators: newCanvas.collaborators,
+      createdAt: newCanvas.createdAt,
+      updatedAt: newCanvas.updatedAt,
+    });
   } catch (error) {
     console.error("Error creating canvas:", error);
-    res.status(500).json({ message: "Internal Server Error" });
+    return res.status(500).json({ message: "Internal Server Error" });
   }
 };
 
 export const getInviteLink = async (req: Request, res: Response) => {
-  const { _id } = req.params;
-  console.log("backent to generate url");
+  try {
+    const { _id } = req.params;
 
-  const canvas = await Canvas.findById(_id).select("inviteToken");
+    const [requester, canvas] = await Promise.all([
+      User.findOne({ firebaseUid: req.user!.uid }),
+      Canvas.findById(_id).select("+inviteToken +inviteTokenExpiresAt"),
+    ]);
 
-  if (!canvas) {
-    return res.status(404).json({ message: "Canvas not found" });
+    if (!requester || !canvas) {
+      return res.status(404).json({ message: "Canvas not found." });
+    }
+
+    const isOwner = canvas.owner.toString() === requester._id.toString();
+    const isCollaborator = canvas.collaborators.some(
+      (id) => id.toString() === requester._id.toString()
+    );
+
+    if (!isOwner && !isCollaborator) {
+      return res
+        .status(403)
+        .json({ message: "Forbidden: You do not have access to this canvas." });
+    }
+
+    const isExpired =
+      !canvas.inviteToken ||
+      !canvas.inviteTokenExpiresAt ||
+      canvas.inviteTokenExpiresAt.getTime() <= Date.now();
+
+    if (isExpired) {
+      const freshInvite = generateInviteToken();
+      canvas.inviteToken = freshInvite.inviteToken;
+      canvas.inviteTokenExpiresAt = freshInvite.inviteTokenExpiresAt;
+      await canvas.save();
+    }
+
+    const clientBaseUrl = process.env.CLIENT_URL || "http://localhost:5174";
+    const inviteLink = `${clientBaseUrl}/join/${_id}/${canvas.inviteToken}`;
+    return res.status(200).json({ inviteLink });
+  } catch (error) {
+    console.error("Error generating invite link:", error);
+    return res.status(500).json({ message: "Internal Server Error" });
   }
-
-  const clientBaseUrl = process.env.CLIENT_URL || "http://localhost:5173";
-  const inviteLink = `${clientBaseUrl}/join/${_id}/${canvas.inviteToken}`;
-  res.status(200).json({ inviteLink });
-}; //creates url with sharetoken
+};
 
 export const requestAccess = async (req: Request, res: Response) => {
   const { _id } = req.params;
-
-  const { inviteToken } = req.body;
-
+  const { inviteToken } = req.body as { inviteToken: string };
   const requestingFirebaseUid = req.user!.uid;
 
-  // console.log(
-  //   `Received access request for canvas ${_id} by user ${requestingFirebaseUid}`,
-  // );
-
   try {
-    const canvas = await Canvas.findById(_id);
+    const [canvas, requestingUser] = await Promise.all([
+      Canvas.findById(_id).select("+inviteToken +inviteTokenExpiresAt"),
+      User.findOne({ firebaseUid: requestingFirebaseUid }),
+    ]);
+
     if (!canvas) {
-      return res.status(404).json({ message: "Canvas not found" });
+      return res.status(404).json({ message: "Canvas not found." });
     }
 
-    if (canvas.inviteToken !== inviteToken) {
+    if (
+      !canvas.inviteToken ||
+      !canvas.inviteTokenExpiresAt ||
+      canvas.inviteTokenExpiresAt.getTime() <= Date.now() ||
+      !timingSafeEqualString(canvas.inviteToken, inviteToken)
+    ) {
       return res
         .status(403)
         .json({ message: "Invalid or expired invite link." });
     }
 
-    const requestingUser = await User.findOne({
-      firebaseUid: requestingFirebaseUid,
-    });
     if (!requestingUser) {
       return res
         .status(404)
         .json({ message: "Requesting user profile not found." });
     }
 
-    if (canvas.collaborators.includes(requestingUser._id)) {
+    const alreadyCollaborator = canvas.collaborators.some(
+      (id) => id.toString() === requestingUser._id.toString()
+    );
+    if (alreadyCollaborator) {
       return res
         .status(409)
         .json({ message: "You already have access to this canvas." });
     }
+
     const requestDocRef = firestoreDb
       .collection("canvases")
       .doc(_id)
       .collection("pendingRequests")
-      .doc(requestingUser._id.toString()); //adding user id to request list
+      .doc(requestingUser._id.toString());
+
+    const tokenPhoto =
+      typeof req.user?.picture === "string" &&
+      req.user.picture.startsWith("https://")
+        ? req.user.picture.slice(0, 500)
+        : "";
 
     await requestDocRef.set({
       userId: requestingUser._id.toString(),
       userName: requestingUser.displayName,
-      userEmail: requestingUser.email,
+      userEmail: requestingUser.email || "",
+      userPhotoURL: tokenPhoto || requestingUser.photoURL || "",
       timestamp: new Date(),
     });
 
-    console.log(
-      `Successfully created pending request for user ${requestingUser._id} on canvas ${_id}`,
-    );
-    res.status(200).json({ message: "Access request sent successfully." });
+    return res.status(200).json({ message: "Access request sent successfully." });
   } catch (error) {
     console.error("Error in requestAccess controller:", error);
-    res
+    return res
       .status(500)
       .json({ message: "Server error while processing your request." });
   }
@@ -138,24 +236,23 @@ export const requestAccess = async (req: Request, res: Response) => {
 
 export const approveRequest = async (req: Request, res: Response) => {
   const { _id: canvasId } = req.params;
-  const { userIdToApprove } = req.body;
-  const ownerFirebaseUid = req.user?.uid;
-
-  if (!userIdToApprove) {
-    return res.status(400).json({ message: "User ID to approve is required." });
-  }
+  const { userIdToApprove } = req.body as { userIdToApprove: string };
+  const ownerFirebaseUid = req.user!.uid;
 
   try {
-    const canvas = await Canvas.findById(canvasId).populate("owner");
+    const canvas = await Canvas.findById(canvasId).populate<{
+      owner: { _id: string; firebaseUid: string } | null;
+    }>("owner", "firebaseUid");
+
     if (!canvas) {
       return res.status(404).json({ message: "Canvas not found." });
     }
 
-    if ((canvas.owner as any).firebaseUid !== ownerFirebaseUid) {
+    if (canvas.owner?.firebaseUid !== ownerFirebaseUid) {
       return res
         .status(403)
         .json({ message: "Forbidden: You are not the owner of this canvas." });
-    } //check that approval is done by the owner or not
+    }
 
     const userToApprove = await User.findById(userIdToApprove);
     if (!userToApprove) {
@@ -164,134 +261,226 @@ export const approveRequest = async (req: Request, res: Response) => {
         .json({ message: "User to approve was not found." });
     }
 
-    await Canvas.updateOne(
-      { _id: canvasId },
-      { $addToSet: { collaborators: userToApprove._id } },
+    await Promise.all([
+      Canvas.updateOne(
+        { _id: canvasId },
+        { $addToSet: { collaborators: userToApprove._id } }
+      ),
+      User.updateOne(
+        { _id: userToApprove._id },
+        { $addToSet: { joinedCanvases: canvasId } }
+      ),
+    ]);
+
+    const updatedCanvas = await Canvas.findById(canvasId).populate<{
+      collaborators: { firebaseUid: string }[];
+    }>("collaborators", "firebaseUid");
+
+    await syncCanvasAccessToFirestore(
+      canvasId,
+      canvas.owner.firebaseUid,
+      updatedCanvas?.collaborators.map((c) => c.firebaseUid) ?? []
     );
 
-    await User.updateOne(
-      { _id: userToApprove._id },
-      { $addToSet: { joinedCanvases: canvasId } },
-    );
+    await Promise.all([
+      firestoreDb
+        .collection("canvases")
+        .doc(canvasId)
+        .collection("pendingRequests")
+        .doc(userIdToApprove)
+        .delete(),
+      sendUserNotification(userToApprove.firebaseUid, {
+        type: "request_approved",
+        canvasId,
+        canvasName: canvas.name,
+        message: `Your request to join "${canvas.name}" was approved!`,
+      }).catch((err) => {
+        console.warn("Failed to send approval notification:", err);
+      }),
+    ]);
 
-    const requestDocRef = firestoreDb
-      .collection("canvases")
-      .doc(canvasId)
-      .collection("pendingRequests")
-      .doc(userIdToApprove);
-
-    await requestDocRef.delete();
-
-    console.log(`User ${userIdToApprove} approved for canvas ${canvasId}`);
-    res.status(200).json({ message: "User approved successfully." });
+    return res.status(200).json({ message: "User approved successfully." });
   } catch (error) {
     console.error("Error approving request:", error);
-    res.status(500).json({ message: "Internal Server Error during approval." });
+    return res
+      .status(500)
+      .json({ message: "Internal Server Error during approval." });
   }
 };
 
 export const declineRequest = async (req: Request, res: Response) => {
   const { _id: canvasId } = req.params;
-  const { userIdToDecline } = req.body;
-  const ownerFirebaseUid = req.user?.uid;
-
-  const canvas = await Canvas.findById(canvasId);
+  const { userIdToDecline } = req.body as { userIdToDecline: string };
+  const ownerFirebaseUid = req.user!.uid;
 
   try {
+    const canvas = await Canvas.findById(canvasId).populate<{
+      owner: { firebaseUid: string } | null;
+    }>("owner", "firebaseUid");
+
     if (!canvas) {
       return res.status(404).json({ message: "Canvas not found." });
     }
 
-    const owner = await User.findById(canvas.owner);
-    if (owner?.firebaseUid !== ownerFirebaseUid) {
+    if (canvas.owner?.firebaseUid !== ownerFirebaseUid) {
       return res
         .status(403)
         .json({ message: "Forbidden: You are not the owner." });
     }
-    const requestDocRef = firestoreDb
-      .collection("canvases")
-      .doc(canvasId)
-      .collection("pendingRequests")
-      .doc(userIdToDecline);
 
-    await requestDocRef.delete();
-    console.log(`User ${userIdToDecline} declined for canvas ${canvasId}`);
-    res.status(200).json({ message: "Request declined successfully." });
+    const [declinedUser] = await Promise.all([
+      User.findById(userIdToDecline).select("firebaseUid"),
+      firestoreDb
+        .collection("canvases")
+        .doc(canvasId)
+        .collection("pendingRequests")
+        .doc(userIdToDecline)
+        .delete(),
+    ]);
+
+    if (declinedUser?.firebaseUid) {
+      await sendUserNotification(declinedUser.firebaseUid, {
+        type: "request_declined",
+        canvasId,
+        canvasName: canvas.name,
+        message: `Your request to join "${canvas.name}" was declined.`,
+      }).catch((err) => {
+        console.warn("Failed to send decline notification:", err);
+      });
+    }
+
+    return res.status(200).json({ message: "Request declined successfully." });
   } catch (error) {
     console.error("Error declining request:", error);
-    res.status(500).json({ message: "Internal Server Error." });
+    return res.status(500).json({ message: "Internal Server Error." });
   }
 };
 
 export const getCanvases = async (req: Request, res: Response) => {
   try {
-    console.log("request hit for get canvas");
-
     const firebaseUid = req.user!.uid;
     const user = await User.findOne({ firebaseUid });
 
     if (!user) {
-      return res.status(404).json({ message: "User not found" });
+      return res.status(404).json({ message: "User not found." });
     }
 
     const canvases = await Canvas.find({ collaborators: user._id })
       .sort({ updatedAt: -1 })
       .populate("owner", "firebaseUid");
-    res.status(201).json(canvases);
+
+    const collaboratorIds = canvases.flatMap((canvas) =>
+      canvas.collaborators.map((id) => id.toString())
+    );
+    const users = await User.find({ _id: { $in: collaboratorIds } }).select(
+      "firebaseUid"
+    );
+    const uidByMongoId = new Map(
+      users.map((dbUser) => [dbUser._id.toString(), dbUser.firebaseUid])
+    );
+
+    await Promise.all(
+      canvases.map((canvas) => {
+        const owner = canvas.owner as unknown as
+          | { _id?: { toString(): string }; firebaseUid?: string }
+          | undefined;
+        const ownerUid =
+          owner?.firebaseUid ?? uidByMongoId.get(owner?._id?.toString() ?? "");
+
+        if (!ownerUid) return Promise.resolve();
+
+        const collaboratorUids = canvas.collaborators
+          .map((id) => uidByMongoId.get(id.toString()))
+          .filter((uid): uid is string => Boolean(uid));
+
+        return syncCanvasAccessToFirestore(
+          canvas._id.toString(),
+          ownerUid,
+          collaboratorUids
+        );
+      })
+    ).catch((error) => {
+      console.error("Failed to sync canvas access to Firestore:", error);
+    });
+
+    return res.status(200).json(canvases);
   } catch (error) {
-    res.status(500).json({ message: "Internal Server Error" });
+    console.error("Error fetching canvases:", error);
+    return res.status(500).json({ message: "Internal Server Error" });
   }
 };
 
 export const deleteCanvas = async (req: Request, res: Response) => {
   const { _id } = req.params;
-  const firebaseUid = req.user?.uid;
-
-  // console.log("id:", _id);
-  // console.log("firebaseUid:", firebaseUid);
+  const firebaseUid = req.user!.uid;
 
   try {
-    const canvas = await Canvas.findById(_id);
+    const [canvas, user] = await Promise.all([
+      Canvas.findById(_id).populate<{
+        collaborators: { firebaseUid: string }[];
+      }>("collaborators", "firebaseUid"),
+      User.findOne({ firebaseUid }),
+    ]);
 
     if (!canvas) {
-      console.log(`Canvas with ID: ${_id} not found in MongoDB.`);
       return res.status(404).json({ message: "Canvas not found." });
     }
-    // console.log("Found canvas to delete:", canvas);
-
-    const user = await User.findOne({ firebaseUid });
 
     if (!user) {
-      // console.log(
-      //   `User with Firebase UID: ${firebaseUid} not found in our User collection.`
-      // );
       return res.status(403).json({ message: "User not found." });
     }
-    console.log("Found requesting user in DB:", user);
 
     if (canvas.owner.toString() !== user._id.toString()) {
-      console.log(
-        "Authorization failed. Canvas owner:",
-        canvas.owner.toString(),
-        "User ID:",
-        user._id.toString(),
-      );
       return res
         .status(403)
         .json({ message: "Forbidden: You are not the owner of this canvas." });
     }
 
-    await Canvas.findByIdAndDelete(_id);
-    console.log(`Deleted canvas ${_id} from MongoDB.`);
+    const collaboratorUidsToNotify = canvas.collaborators
+      .map((c) => c.firebaseUid)
+      .filter((uid): uid is string => Boolean(uid) && uid !== firebaseUid);
+
+    await Promise.all([
+      Canvas.findByIdAndDelete(_id),
+      User.updateMany(
+        { joinedCanvases: _id },
+        { $pull: { joinedCanvases: _id } }
+      ),
+    ]);
 
     const canvasDocRef = firestoreDb.collection("canvases").doc(_id);
-    await canvasDocRef.delete();
-    console.log(`Deleted canvas ${_id} from Firestore.`);
+    await firestoreDb.recursiveDelete(canvasDocRef);
 
-    res.status(200).json({ message: "Canvas deleted successfully" });
+    await Promise.all(
+      collaboratorUidsToNotify.map((uid) =>
+        sendUserNotification(uid, {
+          type: "canvas_deleted",
+          canvasId: _id,
+          canvasName: canvas.name,
+          message: `The canvas "${canvas.name}" was deleted by its owner.`,
+        }).catch((err) => {
+          console.warn("Failed to send canvas deletion notification:", err);
+        })
+      )
+    );
+
+    const bucketName = process.env.FIREBASE_STORAGE_BUCKET;
+    if (bucketName) {
+      await admin
+        .storage()
+        .bucket(bucketName)
+        .deleteFiles({ prefix: `canvas-images/${_id}/` })
+        .catch((err) => {
+          console.warn(`Failed to clean up Storage files for canvas ${_id}:`, err);
+        });
+    }
+
+    return res.status(200).json({ message: "Canvas deleted successfully." });
   } catch (error) {
     console.error("Server error during canvas deletion:", error);
-    res.status(500).json({ message: "Server error during canvas deletion." });
+    return res
+      .status(500)
+      .json({ message: "Server error during canvas deletion." });
   }
 };
 
@@ -299,32 +488,78 @@ export const removeContributor = async (req: Request, res: Response) => {
   try {
     const { _id, userId: userIdToRemove } = req.params;
 
-    // console.log("\n--- Received request to remove contributor ---");
-    // console.log("Canvas ID received from URL:", _id);
-    // console.log("Firebase UID received from URL:", userIdToRemove);
-    const userToRemove = await User.findOne({ firebaseUid: userIdToRemove });
-    const canvas = await Canvas.findById(_id);
+    const [requester, userToRemove, canvas] = await Promise.all([
+      User.findOne({ firebaseUid: req.user!.uid }),
+      User.findOne({ firebaseUid: userIdToRemove }),
+      Canvas.findById(_id),
+    ]);
 
-    if (!canvas || !userToRemove) {
+    if (!requester || !canvas || !userToRemove) {
       return res.status(404).json({ message: "Canvas or user not found." });
     }
 
-    const mongoUserIdToRemove = userToRemove._id;
+    const requesterId = requester._id.toString();
+    const ownerId = canvas.owner.toString();
+    const targetId = userToRemove._id.toString();
 
-    await Canvas.updateOne(
-      { _id: _id },
+    const isOwner = requesterId === ownerId;
+    const isSelf = requesterId === targetId;
 
-      { $pull: { collaborators: mongoUserIdToRemove } },
+    if (!isOwner && !isSelf) {
+      return res.status(403).json({
+        message: "Forbidden: only the owner can remove other contributors.",
+      });
+    }
+
+    if (targetId === ownerId) {
+      return res
+        .status(400)
+        .json({ message: "The canvas owner cannot be removed." });
+    }
+
+    const isCollaborator = canvas.collaborators.some(
+      (id) => id.toString() === targetId
     );
+    if (!isCollaborator) {
+      return res
+        .status(404)
+        .json({ message: "User is not a contributor to this canvas." });
+    }
 
-    await User.updateOne(
-      { _id: userToRemove._id },
-      { $pull: { joinedCanvases: _id } },
-    );
+    await Promise.all([
+      Canvas.updateOne(
+        { _id },
+        { $pull: { collaborators: userToRemove._id } }
+      ),
+      User.updateOne(
+        { _id: userToRemove._id },
+        { $pull: { joinedCanvases: _id } }
+      ),
+      firestoreDb
+        .collection("canvases")
+        .doc(_id)
+        .collection("presence")
+        .doc(userToRemove.firebaseUid)
+        .delete()
+        .catch(() => {}),
+    ]);
 
-    res.status(200).json({ message: "Contributor removed successfully." });
+    const updatedCanvas = await Canvas.findById(_id).populate<{
+      collaborators: { firebaseUid: string }[];
+    }>("collaborators", "firebaseUid");
+    const owner = await User.findById(updatedCanvas?.owner);
+
+    if (owner && updatedCanvas) {
+      await syncCanvasAccessToFirestore(
+        _id,
+        owner.firebaseUid,
+        updatedCanvas.collaborators.map((c) => c.firebaseUid)
+      );
+    }
+
+    return res.status(200).json({ message: "Contributor removed successfully." });
   } catch (error) {
     console.error("Error removing contributor:", error);
-    res.status(500).json({ message: "Internal Server Error" });
+    return res.status(500).json({ message: "Internal Server Error" });
   }
 };

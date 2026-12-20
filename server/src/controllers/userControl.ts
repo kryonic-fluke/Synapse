@@ -1,54 +1,56 @@
 import { Response } from "express";
-import { User } from "../models/userModal";
-import { AuthentucatedRequestCheck } from "../middleware/authMiddleWare";
+import { User } from "../models/userModel";
+import { AuthenticatedRequest } from "../middleware/authMiddleWare";
 
-export const createOrUpdateUser = async (req: AuthentucatedRequestCheck, res: Response) => {
+const sanitizePhotoUrl = (raw: unknown): string => {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("https://") || trimmed.length > 500) return "";
+  return trimmed;
+};
+
+export const createOrUpdateUser = async (
+  req: AuthenticatedRequest,
+  res: Response
+) => {
   try {
-    // console.log(" MIDDLEWARE RESULT DEBUG:");
-    // console.log("req.user:", req.user);
-   
-    
     const firebaseUid = req.user?.uid;
-    const { email, displayName } = req.body;
-    
-    if (!firebaseUid || !email) {
-      
-      return res.status(400).json({ 
-        message: "Auth token is invalid or email is missing.",
-        debug: {
-          hasUser: !!req.user,
-          userUid: req.user?.uid,
-          userEmail: req.user?.email,
-          bodyEmail: email
-        }
-      });
+    const tokenEmail = req.user?.email?.trim().toLowerCase();
+    const tokenName =
+      (typeof req.user?.name === "string" && req.user.name.trim()) ||
+      (tokenEmail ? tokenEmail.split("@")[0] : "New User");
+    const tokenPhotoURL = sanitizePhotoUrl(req.user?.picture);
+
+    if (!firebaseUid) {
+      return res.status(401).json({ message: "Not authorized." });
+    }
+
+    const updateSet: Record<string, string> = {
+      displayName: tokenName.slice(0, 100),
+    };
+    if (tokenEmail) {
+      updateSet.email = tokenEmail;
+    }
+    if (tokenPhotoURL) {
+      updateSet.photoURL = tokenPhotoURL;
     }
 
     const user = await User.findOneAndUpdate(
-      { firebaseUid: firebaseUid },
-      { 
-        $set: { 
-          email: email, 
-          displayName: displayName || 'New User' 
-        },
-        $setOnInsert: { 
-          firebaseUid: firebaseUid 
-        }
+      { firebaseUid },
+      {
+        $set: updateSet,
+        $setOnInsert: { firebaseUid },
       },
-      { 
-        new: true, 
-        upsert: true, 
-        setDefaultsOnInsert: true
+      {
+        new: true,
+        upsert: true,
+        setDefaultsOnInsert: true,
       }
     );
 
-    console.log(`✅ User ${user.email} with UID ${user.firebaseUid} synced successfully.`);
-    res.status(200).json(user);
-
+    return res.status(200).json(user);
   } catch (error) {
-    console.error(" error in createOrUpdateUser:", error);
-    res.status(500).json({ message: "Internal Server Error" });
+    console.error("Error in createOrUpdateUser:", error);
+    return res.status(500).json({ message: "Internal Server Error" });
   }
 };
-
-
