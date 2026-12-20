@@ -8,7 +8,6 @@ import {
 } from "react";
 import { auth } from "../services/firebase";
 import { userBackEndSyncData } from "../api/users";
-import type { UserSyncDataBackEnd } from "../types";
 
 interface AuthContextType {
   user: User | null;
@@ -17,6 +16,7 @@ interface AuthContextType {
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
+
 interface AuthProviderProps {
   children: ReactNode;
 }
@@ -28,38 +28,24 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   const logout = async () => {
     try {
       await signOut(auth);
-      // console.log("User signed out successfully.");
     } catch (error) {
       console.error("Error signing out:", error);
     }
   };
+
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (user) {
         setCurrentUser(user);
-
         try {
-          const userDataToSync: UserSyncDataBackEnd = {
-            firebaseUid: user.uid,
-            email: user.email || "",
-            displayName: user.displayName || "New User",
-          };
-
-          // console.log(
-          //   "AuthProvider: Syncing user to backend...",
-          //   userDataToSync
-          // );
-          await userBackEndSyncData(userDataToSync);
-          // console.log("AuthProvider: User sync successful.");
+          await userBackEndSyncData();
         } catch (error) {
           console.error(
             "AuthProvider: Failed to sync user on auth state change.",
             error
           );
         }
-      
       } else {
-      
         setCurrentUser(null);
       }
       setIsLoading(false);
@@ -73,6 +59,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     isLoading,
     logout,
   };
+
   return (
     <AuthContext.Provider value={value}>
       {!isLoading && children}
@@ -80,6 +67,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   );
 };
 
+// eslint-disable-next-line react-refresh/only-export-components
 export const useAuth = (): AuthContextType => {
   const context = useContext(AuthContext);
   if (context === undefined) {

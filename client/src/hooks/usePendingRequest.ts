@@ -1,28 +1,35 @@
+import { useState, useEffect } from "react";
+import { listenForPendingRequests, type PendingRequest } from "../api/canvas";
 
-import { useState, useEffect } from 'react';
-import { listenForPendingRequests,type PendingRequest } from '../api/canvas'; // Import our new separated function
-
-export const usePendingRequests = (_id: string | undefined) => {
+export const usePendingRequests = (
+  _id: string | undefined,
+  enabled: boolean = true
+) => {
   const [requests, setRequests] = useState<PendingRequest[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
-    if (!_id) {
+    if (!_id || !enabled) {
+      setRequests([]);
       setIsLoading(false);
       return;
     }
 
-    const unsubscribe = listenForPendingRequests(_id, (newRequests) => {
-      setRequests(newRequests);
-      setIsLoading(false);
-    });
+    setIsLoading(true);
+    const unsubscribe = listenForPendingRequests(
+      _id,
+      (newRequests) => {
+        setRequests(newRequests);
+        setIsLoading(false);
+      },
+      () => {
+        setRequests([]);
+        setIsLoading(false);
+      }
+    );
 
-    return () => {
-      // console.log("Cleaning up pending requests listener for canvas:", _id);
-      unsubscribe();
-    };
-    
-  }, [_id]); 
+    return () => unsubscribe();
+  }, [_id, enabled]);
 
   return { requests, data: requests, isLoading };
 };

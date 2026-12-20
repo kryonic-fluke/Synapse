@@ -6,6 +6,7 @@ import { Spinner } from "./components/Spinner";
 import { lazy, Suspense } from "react";
 import { ReactFlowProvider } from "reactflow";
 import { SidebarProvider } from "./context/Sidebarcontext";
+import { NotificationListener } from "./hooks/useUserNotifications";
 
 const HomePage = lazy(() =>
   import("./pages/HomePage").then((module) => ({ default: module.HomePage })),
@@ -46,11 +47,13 @@ const NotFoundPage = lazy(() =>
   })),
 );
 
+const queryClient = new QueryClient();
+
 const App = () => {
-  const queryClient = new QueryClient();
   return (
     <BrowserRouter>
       <QueryClientProvider client={queryClient}>
+        <NotificationListener />
         <SidebarProvider>
           <LayoutProvider>
             <Suspense

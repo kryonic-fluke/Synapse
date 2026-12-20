@@ -33,6 +33,7 @@ export const SidebarProvider = ({ children }: { children: ReactNode }) => {
 };
 
 
+// eslint-disable-next-line react-refresh/only-export-components
 export const useSidebarContext = () => {
   const context = useContext(SidebarContext);
   if (context === undefined) {

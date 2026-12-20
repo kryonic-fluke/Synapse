@@ -1,4 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { isAxiosError } from "axios";
 import toast from "react-hot-toast";
 import { removeContributor } from "../api/canvas";
 
@@ -9,12 +10,15 @@ export const useRemoveContributor = () => {
     mutationFn: (params: { canvasId: string; userId: string }) =>
       removeContributor(params),
     onSuccess: () => {
-      toast.success("Canvas leave successfull");
-      queryClient.invalidateQueries({ queryKey: ["canvases"] }); 
+      toast.success("Left canvas successfully");
+      queryClient.invalidateQueries({ queryKey: ["canvases"] });
     },
-
-    onError: () => {
-      toast.error("Failed to leave canvas");
+    onError: (error) => {
+      const message =
+        isAxiosError(error) && typeof error.response?.data?.message === "string"
+          ? error.response.data.message
+          : "Failed to leave canvas";
+      toast.error(message);
     },
   });
 };
