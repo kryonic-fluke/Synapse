@@ -1,0 +1,27 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function canvasDoc(canvasId) {
+      return /databases/(default)/documents/canvases/$(canvasId);
+    }
+
+    function isCanvasCollaborator(canvasId) {
+      return request.auth != null
+        && firestore.exists(canvasDoc(canvasId))
+        && request.auth.uid in firestore.get(canvasDoc(canvasId)).data.collaboratorUids;
+    }
+
+    match /canvas-images/{canvasId}/{fileName} {
+      allow read: if isCanvasCollaborator(canvasId);
+      allow write: if isCanvasCollaborator(canvasId)
+        && (
+          request.method == 'delete'
+          || (
+            request.resource.size < 5 * 1024 * 1024
+            && request.resource.contentType.matches('image/(png|jpeg|jpg|webp|gif)')
+          )
+        );
+    }
+  }
+}

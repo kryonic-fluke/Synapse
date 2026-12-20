@@ -22,7 +22,7 @@
 
 ![Real-time Collaboration](docs/gifs/realtime.gif)
 
-## **Multi-user simultaneous editing → Live drag & drop → Text updates → Node resizing → All synchronized instantly with 50ms latency**
+## **Multi-user simultaneous editing → Live drag & drop → Text updates → Node resizing → Real-time Firestore synchronization**
 
 ### **Key Problem Solved**
 - **Before Synapse**: Ideas scattered across multiple tools, poor collaboration, lack of project intelligence
@@ -38,8 +38,8 @@
 
 ## **Performance & Scale**
 
-- **Real-time Updates**: Near-instant multi-client synchronization via Firestore listeners
-- **Serverless Architecture**: Hybrid Architecture: Serverless frontend (Netlify) and real-time layer (Firestore) with a dedicated Express/MongoDB backend
+- **Real-time Updates**: Throttled (50ms) Firestore node synchronization across clients
+- **Architecture**: Hybrid Architecture — React frontend (Netlify), real-time layer (Firestore), and Express/MongoDB backend
 - **Optimized Database**: Dual-database strategy for performance and consistency
 - **Modern Stack**: Built with latest React 19 and TypeScript for maintainability
 
@@ -76,7 +76,7 @@
 ### **Smart Content Categorization**
 ![AI Categorization Demo](docs/gifs/Catagorize.gif)
 
-*Select multiple nodes → AI analysis via Hugging Face → Automatic intelligent tagging → Organized workspace*
+*Select multiple nodes → AI analysis via Google Gemini → Automatic intelligent tagging → Organized workspace*
 
 ### **AI Project Analyst**
 
@@ -169,7 +169,7 @@ Auto-scaling without managing servers, but required stateless API design and col
 | **Real-time** | Google Firestore | Live collaboration |
 | **Database** | MongoDB | Data persistence |
 | **Authentication** | Firebase Auth | Secure user management |
-| **AI/ML** | Hugging Face, Google Gemini | Intelligence features |
+| **AI/ML** | Google Gemini | Server-proxied categorization and project analysis |
 | **Visualization** | ReactFlow, Recharts | Canvas and analytics |
 | **Styling** | Tailwind CSS | Responsive design |
 | **Deployment** | Netlify Functions | Serverless hosting |
@@ -196,12 +196,13 @@ This is the recommended way to run the project for local development.
 3.  **Environment Setup**
     This project uses environment variables for configuration. You'll need to create a `.env` file for the server and a `serviceAccountKey.json` for Firebase.
 
-    *   **Server Environment:** Copy the example file and fill in your details (e.g., MongoDB credentials).
+    *   **Server Environment:** Copy the example file and fill in your details (MongoDB URI, Gemini API key, etc.).
         ```bash
         cp server/.env.example server/.env
+        cp client/.env.example client/.env.local
         ```
 
-    *   **Firebase Credentials:** Place your `serviceAccountKey.json` file in the **root** of the project directory. This file is required and is securely ignored by git.
+    *   **Firebase Credentials:** Place your `serviceAccountKey.json` file in the **root** of the project directory (used by `docker-compose.yml`) or set `FIREBASE_SERVICE_ACCOUNT` / `GOOGLE_APPLICATION_CREDENTIALS`. This file is ignored by git.
 
 4.  **Launch the Application**
     From the root directory, run the following command. Docker will build the images, install dependencies, and start the client and server.
