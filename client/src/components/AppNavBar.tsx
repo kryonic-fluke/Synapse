@@ -29,7 +29,7 @@ export const Navbar = () => {
               </div>
             ) : (
               <div className="hover:opacity-40 rounded-full p-1 transition-all duration-300">
-                     <Bars3Icon className="h- 10 w-10" aria-hidden="true" />
+                     <Bars3Icon className="h-10 w-10" aria-hidden="true" />
 
               </div>
             )}
@@ -72,7 +72,7 @@ export const Navbar = () => {
           </div>
         ) : (
           <div className="flex items-center gap-6">
-            <Link to="/About" className="text-white font-semibold text-xl">
+            <Link to="/about" className="text-white font-semibold text-xl">
               About
             </Link>
             {!isAuthPage && (

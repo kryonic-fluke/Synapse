@@ -26,6 +26,38 @@ interface CanvasListItemProps {
   onSelect: (id: string) => void;
 }
 
+const PendingRequestAvatar = ({
+  name,
+  photoURL,
+}: {
+  name: string;
+  photoURL?: string;
+}) => {
+  const [imgFailed, setImgFailed] = useState(false);
+  const initial = (name?.trim()?.[0] || "?").toUpperCase();
+
+  if (photoURL && !imgFailed) {
+    return (
+      <img
+        src={photoURL}
+        alt={name || "Requester avatar"}
+        referrerPolicy="no-referrer"
+        onError={() => setImgFailed(true)}
+        className="h-8 w-8 rounded-full object-cover flex-shrink-0 border border-gray-600"
+      />
+    );
+  }
+
+  return (
+    <div
+      className="h-8 w-8 rounded-full bg-indigo-600 text-white text-xs font-bold flex items-center justify-center flex-shrink-0"
+      aria-hidden="true"
+    >
+      {initial}
+    </div>
+  );
+};
+
 export const CanvasListItem = ({
   canvas,
   onSelect,
@@ -39,8 +71,9 @@ export const CanvasListItem = ({
   const { mutate: deleteCanvas, isPending: isDeleting } = useDeleteCanvas();
   const { mutate: getInviteLink, isPending: isGettingLink } =
     useGetInviteLink();
+  const isOwner = user?.uid === owner?.firebaseUid;
   const { data: requests, isLoading: isLoadingRequests } =
-    usePendingRequests(canvasId);
+    usePendingRequests(canvasId, isOwner);
   const { mutate: approveRequest, isPending: isApproving } =
     useApproveRequest();
   const { mutate: declineRequest, isPending: isDeclining } =
@@ -81,8 +114,6 @@ const handleOpenConfirmModal = () => {
   const handleDelete = () => {
     deleteCanvas(canvasId);
   };
-
-  const isOwner = user?.uid === owner?.firebaseUid;
 
   const handleApprove = (userIdToApprove: string) => {
     approveRequest({ canvasId, userIdToApprove });
@@ -158,17 +189,23 @@ const handleOpenConfirmModal = () => {
                                 active ? "bg-gray-800" : ""
                               } text-white group flex rounded-md items-center justify-between w-full px-3 py-2 text-sm gap-4 max-h-60 `}
                             >
-                              <div className="flex flex-col text-left">
-                                <span className="font-semibold text-gray-100">
-                                  {req.userName}
-                                </span>
-                                <span
-                                  className={`${
-                                    active ? "text-blue-200" : "text-gray-400"
-                                  } text-xs`}
-                                >
-                                  {req.userEmail}
-                                </span>
+                              <div className="flex items-center gap-3 min-w-0">
+                                <PendingRequestAvatar
+                                  name={req.userName}
+                                  photoURL={req.userPhotoURL}
+                                />
+                                <div className="flex flex-col text-left min-w-0">
+                                  <span className="font-semibold text-gray-100 truncate">
+                                    {req.userName}
+                                  </span>
+                                  <span
+                                    className={`${
+                                      active ? "text-blue-200" : "text-gray-400"
+                                    } text-xs truncate`}
+                                  >
+                                    {req.userEmail}
+                                  </span>
+                                </div>
                               </div>
                               <div className="space-x-2 flex-shrink-0  ">
                                 <button
@@ -223,7 +260,7 @@ const handleOpenConfirmModal = () => {
                           onClick={handleDelete}
                           disabled={isDeleting}
                           className={`${
-                            active ? " text-red-600" : "text-white-500"
+                            active ? "text-red-600" : "text-gray-200"
                           }  group flex justify-center w-full items-center gap-3 rounded-md px-3 py-2 text-md disabled:opacity-50 text-left font-medium transition-colors duration-400 ease-in-out`}
                         >
                           <p>{isDeleting ? "Deleting..." : "Delete Canvas"}</p>

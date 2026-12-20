@@ -28,7 +28,7 @@ const {isSidebarOpen}  = useLayout();
               Ready to continue planning? Jump back into your projects and keep the ideas flowing.
             </p>
             <Link 
-              to={`/app/canvas/${selectedCanvasId}`}
+              to={selectedCanvasId ? `/app/canvas/${selectedCanvasId}` : "/app"}
               className="px-8 py-4 bg-blue-600 text-white font-bold text-lg rounded-lg hover:bg-blue-700 transition-transform transform hover:scale-105 duration-300 shadow-xl"
             >
               Go to Your Canvases

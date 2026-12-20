@@ -15,30 +15,36 @@ import ReactFlow, {
   type NodeChange,
   type Node,
   type Connection,
+  type Edge,
   useReactFlow,
-  Edge,
 } from "reactflow";
 import { throttle } from "lodash";
 import "reactflow/dist/style.css";
-import { useCanvasNodes } from "../hooks/useCanvasNodes";
-import { useCanvasEdges } from "../hooks/useCanvasEdges";
-import { createEdge, createNode, updateNodes } from "../api/canvas";
 import { useParams } from "react-router-dom";
-import { EditableNode } from "../components/EditableNode";
-import { usePresence } from "../hooks/usePresence";
 import { getAuth } from "firebase/auth";
 import { Menu } from "@headlessui/react";
+import { deleteObject, getStorage, ref } from "firebase/storage";
+import toast from "react-hot-toast";
+
+import { useCanvasNodes } from "../hooks/useCanvasNodes";
+import { useCanvasEdges } from "../hooks/useCanvasEdges";
+import {
+  createEdge,
+  createNode,
+  deleteEdge as deleteEdgeApi,
+  deleteNode as deleteNodeApi,
+  updateNodes,
+} from "../api/canvas";
+import { EditableNode } from "../components/EditableNode";
+import { usePresence } from "../hooks/usePresence";
 import { ChecklistNode } from "../components/CheckListNode";
 import { StickyNote } from "../components/StickyNodes";
 import { ImageNode } from "../components/ImageNode";
 import { useCategorizeNodes } from "../hooks/useCategorize";
 import { useCanvasStats } from "../hooks/useCanvasStats";
 import { SnapshotView } from "./Snapshotview";
-import { useDeleteNode } from "../hooks/useDeleteNode";
-import { useDeleteEdge } from "../hooks/useDeleteEdge";
 import { ConfirmModal } from "../components/ConfirmModalProps";
 import { Spinner } from "../components/Spinner";
-import { deleteObject, getStorage, ref } from "firebase/storage";
 
 export const CanvasView = () => {
   const {
@@ -49,20 +55,18 @@ export const CanvasView = () => {
   const { edges, setEdges, isLoading: isEdgesLoading } = useCanvasEdges();
   const { _id: canvasId } = useParams<{ _id: string }>();
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
-  const { mutate: deleteNode } = useDeleteNode();
-  const { mutate: deleteEdge } = useDeleteEdge();
-  const [itemsToDelete, setItemsToDelete] = useState<{  nodes: Node[];  edges: Edge[];} | null>(null);
+  const [itemsToDelete, setItemsToDelete] = useState<{
+    nodes: Node[];
+    edges: Edge[];
+  } | null>(null);
   const stats = useCanvasStats();
 
-  const { getNodes } = useReactFlow();
-  
+  const { getNodes, fitView } = useReactFlow();
   const { mutate: categorize, isPending: isCategorizing } =
     useCategorizeNodes();
 
-  const activePresenceMap = usePresence(canvasId!);
+  const activePresenceMap = usePresence(canvasId);
   const currentUserId = getAuth().currentUser?.uid;
-
- 
 
   const deletionMessage = useMemo(() => {
     if (!itemsToDelete) return "";
@@ -73,11 +77,9 @@ export const CanvasView = () => {
     if (nodeCount > 0 && edgeCount > 0) {
       return `Are you sure you want to delete ${nodeCount} node(s) and ${edgeCount} edge(s)?`;
     }
-
     if (nodeCount > 0) {
       return `Are you sure you want to delete ${nodeCount} node(s)?`;
     }
-
     if (edgeCount > 0) {
       return `Are you sure you want to delete ${edgeCount} edge(s)?`;
     }
@@ -86,29 +88,33 @@ export const CanvasView = () => {
   }, [itemsToDelete]);
 
   const performDeletion = async () => {
-
-    
     if (!itemsToDelete || !canvasId) return;
 
-   
-    for (const node of itemsToDelete.nodes) {
-      if (node.type === "image" && node.data.path) {
-        try {
-          const storage = getStorage();
-          const imageRef = ref(storage, node.data.path);
-          await deleteObject(imageRef);
-          console.log(`Successfully deleted image for node ${node.id}`);
-        } catch (error) {
-          console.warn(`Failed to delete image for node ${node.id}:`, error);
-        }
-      }
-      deleteNode({ canvasId, nodeId: node.id });
-    }
-    for (const edge of itemsToDelete.edges) {
-      deleteEdge({ canvasId, edgeId: edge.id });
-    }
+    const pending = itemsToDelete;
     setItemsToDelete(null);
+
+    const toastId = toast.loading("Deleting selection...");
+    try {
+      const storage = getStorage();
+      await Promise.all([
+        ...pending.nodes.map(async (node) => {
+          if (node.type === "image" && node.data?.path) {
+            const imageRef = ref(storage, node.data.path);
+            await deleteObject(imageRef).catch((err) => {
+              console.warn(`Failed to delete image for node ${node.id}:`, err);
+            });
+          }
+          return deleteNodeApi(canvasId, node.id);
+        }),
+        ...pending.edges.map((edge) => deleteEdgeApi(canvasId, edge.id)),
+      ]);
+      toast.success("Selection deleted!", { id: toastId });
+    } catch (error) {
+      console.error("Failed to delete selection:", error);
+      toast.error("Failed to delete some items.", { id: toastId });
+    }
   };
+
   const cancelDeletion = () => {
     setItemsToDelete(null);
   };
@@ -116,33 +122,31 @@ export const CanvasView = () => {
   const NodeChangeThrottle = useRef(
     throttle(
       (
-        canvasId: string,
+        targetCanvasId: string,
         nodeId: string,
         position: { x: number; y: number }
       ) => {
-        updateNodes(canvasId, nodeId, { position }).catch((err) => {
-          console.error("Throttled update failed", err);
+        updateNodes(targetCanvasId, nodeId, { position }).catch((err) => {
+          console.error("Throttled update failed:", err);
         });
       },
       50
     )
   ).current;
 
-  //  updating a position real time, idk this is updating position real time
   const handleCategorizeClick = () => {
-    const allNodes = getNodes();
-
-    const selectedNodes = allNodes.filter(
+    const selectedNodes = getNodes().filter(
       (node) =>
         node.selected &&
-        ["sticky", "editableNode", "checklist"].includes(node.type!)
+        node.type &&
+        ["sticky", "editableNode", "checklist"].includes(node.type)
     );
 
     if (selectedNodes.length > 0) {
       categorize(selectedNodes);
     } else {
-      alert(
-        "Please select one or more text, sticky, or checklist nodes to categorize."
+      toast(
+        "Select one or more text, sticky, or checklist nodes to categorize."
       );
     }
   };
@@ -158,129 +162,55 @@ export const CanvasView = () => {
             : node
         )
       );
-      const firestorePayload = {
+
+      updateNodes(canvasId, nodeId, {
         width: style.width,
         height: style.height,
-      };
-      updateNodes(canvasId, nodeId, firestorePayload).catch((err) => {
-        console.error(`error occured during resizing for node: ${nodeId}`, err);
+      }).catch((err) => {
+        console.error(`Error resizing node ${nodeId}:`, err);
       });
     },
     [canvasId, setNodes]
   );
 
-  // const onNodeLabelChange = useCallback(
-  //   (nodeId: string, newLabel: string) => {
-  //     if (!canvasId || !nodeId || !newLabel) return;
-  //     updateNodes(canvasId, nodeId, { data: { label: newLabel } });
-  //   },
-  //   [canvasId]
-  // );
-
-  // const handleImageChange = useCallback(
-  //   (nodeId: string, updates: { url?: string }) => {
-  //     if (!canvasId || !nodeId) return;
-
-  //     const currentNode = rawNodes.find((node) => node.id === nodeId);
-  //     if (!currentNode) return;
-
-  //     const mergedData = {
-  //       ...currentNode.data,
-  //       ...updates,
-  //     };
-
-  //     // optimistic update
-  //     setNodes((prevNodes) =>
-  //       prevNodes.map((node) =>
-  //         node.id === nodeId ? { ...node, data: mergedData } : node
-  //       )
-  //     );
-
-  //     updateNodes(canvasId, nodeId, { data: mergedData }).catch((err) => {
-  //       console.error(`Failed to update image node ${nodeId}`, err);
-  //     });
-  //   },
-  //   [canvasId, rawNodes, setNodes]
-  // );
-
   const handleNodeDataChange = useCallback(
-    (nodeId: string, updates: object) => {
+    (nodeId: string, updates: Record<string, unknown>) => {
       if (!nodeId || !canvasId) return;
+
       setNodes((currentNodes) =>
         currentNodes.map((node) => {
           if (node.id !== nodeId) return node;
-          const updatedData = { ...node.data, ...updates };
-          return { ...node, data: updatedData };
+          return { ...node, data: { ...node.data, ...updates } };
         })
       );
 
-      const nodeForFirestore = rawNodes.find((n) => n.id === nodeId);
-      if (nodeForFirestore) {
-        const mergedData = { ...nodeForFirestore.data, ...updates };
-        updateNodes(canvasId, nodeId, { data: mergedData }).catch((err) => {
-          console.error(
-            `[handleNodeDataChange] Failed to update node ${nodeId} in Firestore.`,
-            err
-          );
-        });
-      }
+      const dotUpdates = Object.fromEntries(
+        Object.entries(updates).map(([key, value]) => [`data.${key}`, value])
+      );
+
+      updateNodes(canvasId, nodeId, dotUpdates).catch((err) => {
+        console.error(`Failed to update node ${nodeId} in Firestore:`, err);
+      });
     },
-    [rawNodes, setNodes, canvasId]
+    [setNodes, canvasId]
   );
 
-  // const handleStickyChange = useCallback(
-  //   (nodeId: string, updates: { text?: string; color?: string }) => {
-  //     if (!canvasId || !nodeId) return;
-
-  //     console.log("handleStickyChange called with:", { nodeId, updates });
-
-  //     const currentNode = rawNodes.find((node) => node.id === nodeId);
-  //     if (!currentNode) {
-  //       console.error("Node not found:", nodeId);
-  //       return;
-  //     }
-
-  //     const mergedData = {
-  //       ...currentNode.data,
-  //       ...updates,
-  //     };
-
-  //     console.log("Merged data:", mergedData);
-
-  //     setNodes((prevNodes) =>
-  //       prevNodes.map((node) =>
-  //         node.id === nodeId ? { ...node, data: mergedData } : node
-  //       )
-  //     );
-
-  //     updateNodes(canvasId, nodeId, { data: mergedData }).catch((err) => {
-  //       console.error(`Failed to update sticky note ${nodeId}`, err);
-  //     });
-  //   },
-  //   [canvasId, rawNodes, setNodes]
-  // );
   const hydratedNodes = useMemo(() => {
     return rawNodes.map((node) => {
       const isBeingEdited = activePresenceMap.has(node.id);
       const editorId = activePresenceMap.get(node.id);
 
-      const commonNodeDataProps = {
-        onDataChange: (updates: object) =>
-          handleNodeDataChange(node.id, updates),
-
-        onNodeResize: (style: { width: number; height: number }) =>
-          handleNodeResize(node.id, style),
-
-        isBeingEditedByAnotherUser: isBeingEdited && editorId !== currentUserId,
-
-        canvasId: canvasId,
-      };
-
       return {
         ...node,
         data: {
           ...node.data,
-          ...commonNodeDataProps,
+          onDataChange: (updates: Record<string, unknown>) =>
+            handleNodeDataChange(node.id, updates),
+          onNodeResize: (style: { width: number; height: number }) =>
+            handleNodeResize(node.id, style),
+          isBeingEditedByAnotherUser:
+            isBeingEdited && editorId !== currentUserId,
+          canvasId,
         },
         style: { width: node.width ?? 200, height: node.height ?? 150 },
       };
@@ -310,78 +240,81 @@ export const CanvasView = () => {
     };
   }, [NodeChangeThrottle]);
 
- const onNodesChange: (changes: NodeChange[]) => void = useCallback(
-  (changes) => {
-    if (!canvasId) return;
+  const onNodesChange = useCallback(
+    (changes: NodeChange[]) => {
+      if (!canvasId) return;
 
-    const removeChanges = changes.filter((change) => change.type === "remove");
-    const otherChanges = changes.filter((change) => change.type !== "remove");
-//filter the chagnes 
-    if (removeChanges.length > 0) {
-      const nodeIdsToDelete = new Set(removeChanges.map((c) => c.id));
-      //get the nodes ids that have to be removed , using set to ensure uniqness
-      const nodesToDelete = rawNodes.filter((node) => nodeIdsToDelete.has(node.id));
-      //get the nodes using i
-      const connectedEdgesToDelete = edges.filter(
-        (edge) => nodeIdsToDelete.has(edge.source) || nodeIdsToDelete.has(edge.target)
-      );
-      
-      setItemsToDelete({ 
-          nodes: nodesToDelete, 
-          edges: connectedEdgesToDelete 
-      });
+      const removeChanges = changes.filter((change) => change.type === "remove");
+      const otherChanges = changes.filter((change) => change.type !== "remove");
 
-    }
+      if (removeChanges.length > 0) {
+        const nodeIdsToDelete = new Set(removeChanges.map((c) => c.id));
+        const nodesToDelete = rawNodes.filter((node) =>
+          nodeIdsToDelete.has(node.id)
+        );
+        const connectedEdgesToDelete = edges.filter(
+          (edge) =>
+            nodeIdsToDelete.has(edge.source) || nodeIdsToDelete.has(edge.target)
+        );
 
-    if (otherChanges.length > 0) {
-      setNodes((nds) => applyNodeChanges(otherChanges, nds));
-      
-      otherChanges.forEach((change) => {
-        if (change.type === "position" && change.position) {
-          NodeChangeThrottle(canvasId, change.id, change.position);
+        setItemsToDelete({
+          nodes: nodesToDelete,
+          edges: connectedEdgesToDelete,
+        });
+      }
 
-          if (change.dragging === false && change.position) {
-            NodeChangeThrottle.flush();
-            updateNodes(canvasId, change.id, {
-              position: change.position,
-            }).catch((err) =>
-              console.error("Final position update failed:", err)
-            );
+      if (otherChanges.length > 0) {
+        setNodes((nds) => applyNodeChanges(otherChanges, nds));
+
+        otherChanges.forEach((change) => {
+          if (change.type === "position" && change.position) {
+            NodeChangeThrottle(canvasId, change.id, change.position);
+
+            if (change.dragging === false) {
+              NodeChangeThrottle.flush();
+              updateNodes(canvasId, change.id, {
+                position: change.position,
+              }).catch((err) =>
+                console.error("Final position update failed:", err)
+              );
+            }
           }
-        }
-      });
-    }
-  },
-  [canvasId, setNodes, NodeChangeThrottle, edges,rawNodes] 
-);
-const onEdgesChange: OnEdgesChange = useCallback(
-  (changes) => {
-    if (!canvasId) return;
+        });
+      }
+    },
+    [canvasId, setNodes, NodeChangeThrottle, edges, rawNodes]
+  );
 
-    const removeChanges = changes.filter((change) => change.type === "remove");
-    const otherChanges = changes.filter((change) => change.type !== "remove");
+  const onEdgesChange: OnEdgesChange = useCallback(
+    (changes) => {
+      if (!canvasId) return;
 
-    if (removeChanges.length > 0) {
-      const edgeIdsToDelete = new Set(removeChanges.map((c) => c.id));
-      const edgesToDelete = edges.filter((edge) => edgeIdsToDelete.has(edge.id));
-      
-      setItemsToDelete(prev => ({ 
-        nodes: prev?.nodes || [], 
-        edges: [...(prev?.edges || []), ...edgesToDelete]
-      }));
-    }
+      const removeChanges = changes.filter((change) => change.type === "remove");
+      const otherChanges = changes.filter((change) => change.type !== "remove");
 
-    if (otherChanges.length > 0) {
-      setEdges((eds) => applyEdgeChanges(otherChanges, eds));
-    }
-  },
-  [canvasId, setEdges, edges] 
-);
+      if (removeChanges.length > 0) {
+        const edgeIdsToDelete = new Set(removeChanges.map((c) => c.id));
+        const edgesToDelete = edges.filter((edge) =>
+          edgeIdsToDelete.has(edge.id)
+        );
+
+        setItemsToDelete((prev) => ({
+          nodes: prev?.nodes || [],
+          edges: [...(prev?.edges || []), ...edgesToDelete],
+        }));
+      }
+
+      if (otherChanges.length > 0) {
+        setEdges((eds) => applyEdgeChanges(otherChanges, eds));
+      }
+    },
+    [canvasId, setEdges, edges]
+  );
 
   const addNode = useCallback(
     (nodeType: "editableNode" | "checklist" | "sticky" | "image") => {
       if (!canvasId) return;
-      const newNodeId = `node_${+new Date()}`;
+      const newNodeId = `node_${crypto.randomUUID()}`;
       let nodeData;
 
       switch (nodeType) {
@@ -390,66 +323,52 @@ const onEdgesChange: OnEdgesChange = useCallback(
             title: "New Checklist",
             items: [
               {
-                id: `task_${+new Date()}`,
+                id: `task_${crypto.randomUUID()}`,
                 text: "First item",
                 completed: false,
               },
             ],
-
             category: null,
-            isBeingEditedByAnotherUser: false,
           };
           break;
         case "image":
           nodeData = {
             url: "",
-            isBeingEditedByAnotherUser: false,
             category: null,
             path: "",
           };
-
           break;
         case "sticky":
           nodeData = {
             text: "",
             color: "yellow",
-            isBeingEditedByAnotherUser: false,
             category: null,
           };
-
           break;
         case "editableNode":
         default:
           nodeData = {
             label: "",
-            isBeingEditedByAnotherUser: false,
             category: null,
           };
-
           break;
       }
-      const width = 300;
-      const height = 200;
-      // Data preparation
+
       const optimisticNode = {
         id: newNodeId,
         type: nodeType,
         position: { x: 250, y: 50 },
-        width,
-        height,
+        width: 300,
+        height: 200,
         data: nodeData,
       };
 
       setNodes((currentNodes) => [...currentNodes, optimisticNode]);
-      // For instant ui feedback
 
-      // const nodeForFirestore = {
-      //     optimisticNode: optimisticNode
-
-      // };
       createNode(canvasId, optimisticNode).catch((err) => {
         setNodes((nds) => nds.filter((n) => n.id !== optimisticNode.id));
-        console.error("failed to add a node", err);
+        console.error("Failed to add node:", err);
+        toast.error("Failed to create node.");
       });
     },
     [canvasId, setNodes]
@@ -457,23 +376,18 @@ const onEdgesChange: OnEdgesChange = useCallback(
 
   const onConnect = useCallback(
     (connection: Connection) => {
-      if (!canvasId) {
-        console.error("onConnect called before canvasId was available.");
-        return;
-      }
-      console.log(`Creating edge for canvas: ${canvasId}`);
+      if (!canvasId) return;
       createEdge(canvasId, connection).catch((err) => {
-        console.error("Failed to create edge in database:", err);
+        console.error("Failed to create edge:", err);
+        toast.error("Failed to connect nodes.");
       });
     },
     [canvasId]
   );
 
-  const { fitView } = useReactFlow();
-
   if (isNodesLoading || isEdgesLoading) {
     return (
-      <div className="w-full h-full flex items-center justify-center bg-[3b82f6]">
+      <div className="w-full h-full flex items-center justify-center bg-gray-100 dark:bg-gray-900">
         <Spinner size="lg" variant="primary" text="Loading Canvas..." />
       </div>
     );
@@ -492,21 +406,24 @@ const onEdgesChange: OnEdgesChange = useCallback(
       <div style={{ width: "100%", height: "100%" }} className="relative">
         <div className="absolute top-2 left-1/2 -translate-x-1/2 z-10">
           <button
+            type="button"
             onClick={handleCategorizeClick}
             disabled={isCategorizing}
-            className="flex items-center justify-center gap-3 bg-blue-600 text-white font-semibold px-4 py-2 rounded-md shadow-lg hover:bg-blue-700 focus:outline-none focus:shadow-700 disabled:bg-gray-400 disabled:cursor-not-allowed transition-all"
+            className="flex items-center justify-center gap-3 bg-blue-600 text-white font-semibold px-4 py-2 rounded-md shadow-lg hover:bg-blue-700 focus:outline-none disabled:bg-gray-400 disabled:cursor-not-allowed transition-all"
           >
             <p>{isCategorizing ? "Thinking..." : "Categorize"}</p>
-            <img src="/img/ai.png" className="h-[1.8rem] w-[1.5rem]" />
+            <img src="/img/ai.png" alt="" className="h-[1.8rem] w-[1.5rem]" />
           </button>
         </div>
 
-        <div className="absolute top-2 right-6 z-10">
+        <div className="absolute top-2 right-6 z-10 flex gap-2">
           <button
-            className="px-3 py-2 bg-blue-500 text-700 text-white rounded-md hover:bg-blue-700 focus:outline-none focus:shadow-700 transition-all"
+            type="button"
+            className="px-3 py-2 bg-blue-500 text-white rounded-md hover:bg-blue-700 focus:outline-none transition-all"
             onClick={() => setIsSidebarOpen(true)}
+            aria-label="Open analytics snapshot"
           >
-            <img src="/img/stats4.png" className="h-[1.8rem] w-[1.5rem]  " />
+            <img src="/img/stats4.png" alt="" className="h-[1.8rem] w-[1.5rem]" />
           </button>
         </div>
 
@@ -514,16 +431,17 @@ const onEdgesChange: OnEdgesChange = useCallback(
           <Menu as={Fragment}>
             <div className="relative inline-block text-left">
               <div>
-                <Menu.Button className=" bg-indigo-500  hover:bg-indigo-600 focus:outline-none   justify-center w-full rounded-md border shadow-sm px-3 py-1  text-lg text-white   font-semibold   focus:ring-indigo-500 translate-all duration-300 ease-in-out">
+                <Menu.Button className="bg-indigo-500 hover:bg-indigo-600 focus:outline-none justify-center w-full rounded-md border shadow-sm px-3 py-1 text-lg text-white font-semibold focus:ring-indigo-500 transition-all duration-300 ease-in-out">
                   +
                 </Menu.Button>
               </div>
 
-              <Menu.Items className="absolute left-0 mt-2 w-56 origin-top-left bg-gray-200 rounded-md divide-y divide-gray-100  shadow-lg ring-1 ring-black ring-opacity-5 focus:outline-none translate-all duration-300 ease-in-out">
-                <div className="px-1 py-1 ">
+              <Menu.Items className="absolute left-0 mt-2 w-56 origin-top-left bg-gray-200 rounded-md divide-y divide-gray-100 shadow-lg ring-1 ring-black ring-opacity-5 focus:outline-none transition-all duration-300 ease-in-out">
+                <div className="px-1 py-1">
                   <Menu.Item>
                     {({ active }) => (
                       <button
+                        type="button"
                         onClick={() => addNode("editableNode")}
                         className={`${
                           active ? "bg-indigo-500 text-white" : "text-gray-900"
@@ -536,6 +454,7 @@ const onEdgesChange: OnEdgesChange = useCallback(
                   <Menu.Item>
                     {({ active }) => (
                       <button
+                        type="button"
                         onClick={() => addNode("checklist")}
                         className={`${
                           active ? "bg-indigo-500 text-white" : "text-gray-900"
@@ -548,6 +467,7 @@ const onEdgesChange: OnEdgesChange = useCallback(
                   <Menu.Item>
                     {({ active }) => (
                       <button
+                        type="button"
                         onClick={() => addNode("sticky")}
                         className={`${
                           active ? "bg-indigo-500 text-white" : "text-gray-900"
@@ -560,6 +480,7 @@ const onEdgesChange: OnEdgesChange = useCallback(
                   <Menu.Item>
                     {({ active }) => (
                       <button
+                        type="button"
                         onClick={() => addNode("image")}
                         className={`${
                           active ? "bg-indigo-500 text-white" : "text-gray-900"
@@ -591,7 +512,6 @@ const onEdgesChange: OnEdgesChange = useCallback(
           onNodesChange={onNodesChange}
           onEdgesChange={onEdgesChange}
           nodeTypes={nodeTypes}
-         
           onConnect={onConnect}
         >
           <Controls />
@@ -599,8 +519,9 @@ const onEdgesChange: OnEdgesChange = useCallback(
         </ReactFlow>
 
         <button
+          type="button"
           onClick={() => fitView()}
-          className="bg-black text-white p-2 rounded-md absolute bottom-2 right-2 hover:opacity-80 hover:active:opacity-70"
+          className="bg-black text-white p-2 rounded-md absolute bottom-2 right-2 hover:opacity-80 active:opacity-70"
         >
           Fit View
         </button>

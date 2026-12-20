@@ -1,10 +1,28 @@
 import { memo, useState, useRef, useCallback, useEffect } from "react";
 import { Handle, NodeResizer, Position, type NodeProps } from "reactflow";
-import { getTagColor } from "../services/getTagColor";
-import { getAuth } from "firebase/auth";
-import { clearEditingPresence, setEditingPresence } from "../api/canvas";
 import { useParams } from "react-router-dom";
-import { deleteObject, getDownloadURL, getStorage, ref, uploadBytes } from "firebase/storage";
+import toast from "react-hot-toast";
+import {
+  deleteObject,
+  getDownloadURL,
+  getStorage,
+  ref,
+  uploadBytes,
+} from "firebase/storage";
+import { getTagColor } from "../services/getTagColor";
+import {
+  connectionHandleClass,
+  resizeHandleStyle,
+  resizeLineStyle,
+} from "./nodeStyle";
+
+const MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_MIME_TYPES: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+};
 
 interface ImageNodeData {
   url: string;
@@ -12,99 +30,86 @@ interface ImageNodeData {
   height: number;
   path?: string;
   category?: string | null;
-  onDataChange: (updates: { url?: string ,path?: string }) => void;
-
-      onNodeResize?: (updates: { width: number; height: number }) => void;
-
+  onDataChange: (updates: { url?: string; path?: string }) => void;
+  onNodeResize?: (updates: { width: number; height: number }) => void;
   isBeingEditedByAnotherUser?: boolean;
 }
 
 export const ImageNode = memo(
-  ({ data, id, selected }: NodeProps<ImageNodeData>) => {
+  ({ data, selected }: NodeProps<ImageNodeData>) => {
     const [isLoading, setIsLoading] = useState(false);
-      const[imgUri,setImgUri]= useState("");
-    
+    const [imgUri, setImgUri] = useState("");
     const [hasError, setHasError] = useState(false);
     const fileInputRef = useRef<HTMLInputElement>(null);
-   
-  const { _id: canvasId } = useParams<{ _id: string }>();
-
-
-    useEffect(() => {
-     const currentUser = getAuth().currentUser;
-    const userId = currentUser?.uid;
-
-      if (selected && canvasId && userId) {
-        setEditingPresence(canvasId, userId, id).catch((err) =>
-          console.error("failed to set presence:", err)
-        );
-
-        return () => {
-          clearEditingPresence(canvasId, userId).catch((err) =>
-            console.error("failed to clear presence:", err)
-          );
-        };
-      }
-    }, [ canvasId, id,selected]);
-
-
+    const { _id: canvasId } = useParams<{ _id: string }>();
 
     useEffect(() => {
       setImgUri("");
-    }, [data.url]); 
+    }, [data.url]);
+
     const displayUrl = imgUri || data.url;
 
-    
-const handleFileUpload = useCallback(
-  (e: React.ChangeEvent<HTMLInputElement>) => { 
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const handleFileUpload = useCallback(
+      (e: React.ChangeEvent<HTMLInputElement>) => {
+        const file = e.target.files?.[0];
+        if (!file || !canvasId) return;
 
-    const reader = new FileReader();
-    reader.readAsDataURL(file);
-    reader.onload = () => {
-      setImgUri(reader.result as string);
-    };
-
-    const performBackgroundUpload = async () => {
-      setIsLoading(true);
-      setHasError(false);
-      
-      try {
-        const oldImagePath = data.path;
-        if (oldImagePath) {
-          const storage = getStorage();
-          const oldImageRef = ref(storage, oldImagePath);
-          await deleteObject(oldImageRef); 
-          // console.log("Successfully deleted old image.");
+        if (fileInputRef.current) {
+          fileInputRef.current.value = "";
         }
 
-        const storage = getStorage();
-const filePath = `canvas-images/${canvasId}/${Date.now()}_${file.name}`;
-        const storageRef = ref(storage, filePath);
-        await uploadBytes(storageRef, file);
-        const downloadURL = await getDownloadURL(storageRef);
+        const ext = ALLOWED_MIME_TYPES[file.type];
+        if (!ext) {
+          toast.error("Only PNG, JPEG, WEBP, or GIF images are allowed.");
+          return;
+        }
 
-        data.onDataChange({ url: downloadURL, path: filePath });
+        if (file.size >= MAX_IMAGE_SIZE_BYTES) {
+          toast.error("Image must be smaller than 5 MB.");
+          return;
+        }
 
-      } catch (error) {
-        console.error("Error during file operation:", error);
-        setHasError(true);
-        setImgUri(""); 
-        alert("Failed to upload image.");
-      } finally {
-        setIsLoading(false);
-      }
-    };
+        const reader = new FileReader();
+        reader.readAsDataURL(file);
+        reader.onload = () => {
+          setImgUri(reader.result as string);
+        };
 
-    performBackgroundUpload();
+        const performUpload = async () => {
+          setIsLoading(true);
+          setHasError(false);
 
-    if (fileInputRef.current) {
-      fileInputRef.current.value = "";
-    }
-  },
-  [data, canvasId]
-);
+          try {
+            const storage = getStorage();
+            const safePath = `canvas-images/${canvasId}/${crypto.randomUUID()}.${ext}`;
+            const storageRef = ref(storage, safePath);
+
+            await uploadBytes(storageRef, file, { contentType: file.type });
+            const downloadURL = await getDownloadURL(storageRef);
+
+            const oldImagePath = data.path;
+            data.onDataChange({ url: downloadURL, path: safePath });
+
+            if (oldImagePath && oldImagePath !== safePath) {
+              const oldImageRef = ref(storage, oldImagePath);
+              await deleteObject(oldImageRef).catch((err) => {
+                console.warn("Failed to remove previous image:", err);
+              });
+            }
+          } catch (error) {
+            console.error("Error uploading image:", error);
+            setHasError(true);
+            setImgUri("");
+            toast.error("Failed to upload image.");
+          } finally {
+            setIsLoading(false);
+          }
+        };
+
+        performUpload();
+      },
+      [data, canvasId]
+    );
 
     const handleUploadClick = useCallback(() => {
       fileInputRef.current?.click();
@@ -120,96 +125,115 @@ const filePath = `canvas-images/${canvasId}/${Date.now()}_${file.name}`;
       setHasError(true);
     }, []);
 
-    const hasImage = !!data.url;
-    const isBeingEditedByAnotherUser = data.isBeingEditedByAnotherUser ?? false;
+    const hasImage = Boolean(displayUrl);
+    const isBeingEditedByAnotherUser =
+      data.isBeingEditedByAnotherUser ?? false;
 
     return (
       <div
-        className={`
-        border-1 rounded-lg shadow-md bg-white overflow-hidden relative
-        transition-all duration-200
-        ${selected ? "ring-2 ring-blue-400" : ""}
-        ${
-          isBeingEditedByAnotherUser
-            ? "animate-pulse border-green-500"
-            : "border-gray-300"
-        }
-        ${!hasImage ? "border-dashed" : ""}
-        hover:shadow-lg
-      `}
-        style={{ width: data.width||`100%` , height:data.height|| `100%` }}
+        className={`group relative flex flex-col rounded-xl bg-white border transition-shadow duration-200 select-none
+          ${
+            isBeingEditedByAnotherUser
+              ? "border-emerald-500 ring-2 ring-emerald-400/30 shadow-md"
+              : selected
+                ? "border-blue-500 shadow-lg"
+                : !hasImage
+                  ? "border-dashed border-slate-300 shadow-sm hover:border-blue-400"
+                  : "border-slate-200 shadow-sm hover:shadow-md"
+          }
+        `}
+        style={{ width: data.width || "100%", height: data.height || "100%" }}
       >
         <NodeResizer
           isVisible={selected}
-          minWidth={150}
-          minHeight={100}
+          minWidth={160}
+          minHeight={120}
+          handleStyle={resizeHandleStyle}
+          lineStyle={resizeLineStyle}
           onResizeEnd={(_event, params) => {
             data.onNodeResize?.({ width: params.width, height: params.height });
           }}
         />
-        <Handle type="source" position={Position.Bottom} />
-        <Handle type="target" position={Position.Top} />
-        
-        {data.category && (
-          <div 
-            className={`absolute bottom-2 left-2 text-white text-xs font-semibold px-2 py-0.5 rounded-full z-10 ${getTagColor(data.category)}`}
-            title={`Category: ${data.category}`}
-          >
-            {data.category}
-          </div>
-        )}
+        <Handle
+          type="target"
+          position={Position.Top}
+          className={connectionHandleClass}
+        />
+        <Handle
+          type="source"
+          position={Position.Bottom}
+          className={connectionHandleClass}
+        />
 
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/*"
+          accept="image/png,image/jpeg,image/webp,image/gif"
           onChange={handleFileUpload}
           style={{ display: "none" }}
         />
 
-        {hasImage && (
+        {hasImage && !isLoading && (
           <button
+            type="button"
             onClick={handleUploadClick}
-            className="absolute top-2 right-2 bg-gray-800 bg-opacity-80 text-white 
-                     px-2 py-1 rounded text-xs hover:bg-opacity-100 transition-all z-10"
+            className={`nodrag absolute top-2.5 right-2.5 bg-slate-900/80 hover:bg-slate-900 text-white
+                     px-2.5 py-1 rounded-md text-xs font-medium shadow-md transition-opacity z-20
+                     ${selected ? "opacity-100" : "opacity-0 group-hover:opacity-100"}`}
           >
-            Change
+            Replace
           </button>
         )}
 
-        <div className="w-full h-full flex items-center justify-center p-[0.3rem] ">
+        <div className="flex-1 min-h-0 w-full flex items-center justify-center p-2 overflow-hidden rounded-xl">
           {!hasImage ? (
             <button
+              type="button"
               onClick={handleUploadClick}
-              className="w-full h-full flex flex-col items-center justify-center 
-                         text-gray-400 hover:bg-gray-50 transition-colors rounded-lg"
+              className="nodrag w-full h-full flex flex-col items-center justify-center gap-2
+                         text-slate-400 hover:text-blue-600 hover:bg-slate-50 transition-colors rounded-lg p-3"
               aria-label="Upload an image"
             >
-              <img src="/img/img2.png" alt="Upload placeholder" className="h-14 w-14 object-contain"/>
-              <span className="text-md mt-6 font-semibold hover:text-blue-500">Click to upload image</span>
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                className="h-9 w-9"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={1.5}
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M2.25 15.75l5.159-5.159a2.25 2.25 0 013.182 0l5.159 5.159m-1.5-1.5l1.409-1.409a2.25 2.25 0 013.182 0l2.909 2.909m-18 3.75h16.5a1.5 1.5 0 001.5-1.5V6a1.5 1.5 0 00-1.5-1.5H3.75A1.5 1.5 0 002.25 6v12a1.5 1.5 0 001.5 1.5zm10.5-11.25h.008v.008h-.008V8.25zm.375 0a.375.375 0 11-.75 0 .375.375 0 01.75 0z"
+                />
+              </svg>
+              <span className="text-sm font-semibold">Click to upload image</span>
+              <span className="text-[11px] text-slate-400">
+                PNG, JPG, WEBP, GIF · Max 5 MB
+              </span>
             </button>
           ) : isLoading ? (
-            <div className="text-center text-gray-500">
-              <div className="animate-spin text-2xl mb-2">⏳</div>
-              <p className="text-sm">Uploading...</p>
+            <div className="flex flex-col items-center gap-2 text-slate-500">
+              <div className="h-7 w-7 rounded-full border-2 border-blue-500 border-t-transparent animate-spin" />
+              <p className="text-xs font-medium">Uploading...</p>
             </div>
           ) : hasError ? (
-            <div className="text-center text-red-500">
-              <div className="text-3xl mb-2">❌</div>
-              <p className="text-sm mb-2">Failed to load image</p>
+            <div className="text-center text-red-500 p-3">
+              <p className="text-sm font-medium mb-2">Failed to load image</p>
               <button
+                type="button"
                 onClick={handleUploadClick}
-                className="px-3 py-1 bg-red-500 text-white rounded hover:bg-red-600 
-                         transition-colors text-sm"
+                className="nodrag px-3 py-1.5 bg-red-500 text-white rounded-md hover:bg-red-600 transition-colors text-xs font-semibold"
               >
                 Choose Different Image
               </button>
             </div>
           ) : (
             <img
-               src={displayUrl} 
+              src={displayUrl}
               alt="User uploaded content"
-              className="max-w-full max-h-full object-contain rounded-md"
+              className="w-full h-full object-contain rounded-lg pointer-events-none"
               onLoad={handleImageLoad}
               onError={handleImageError}
               draggable={false}
@@ -217,13 +241,16 @@ const filePath = `canvas-images/${canvasId}/${Date.now()}_${file.name}`;
           )}
         </div>
 
-        {isBeingEditedByAnotherUser && (
-          <div
-            className="absolute bottom-1 right-1 text-xs text-green-600 font-medium 
-                        bg-white bg-opacity-80 px-1 rounded shadow"
-            title="This node is being edited by another user"
-          >
-            Editing...
+        {data.category && (
+          <div className="px-3 pb-2.5 flex items-center flex-shrink-0">
+            <span
+              className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full shadow-sm ${getTagColor(
+                data.category
+              )}`}
+              title={`Category: ${data.category}`}
+            >
+              {data.category}
+            </span>
           </div>
         )}
       </div>

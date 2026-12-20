@@ -25,7 +25,7 @@ export const Spinner: React.FC<SpinnerProps> = ({
   }[variant];
 
   const textClasses = {
-    primary: "text-gray-700",
+    primary: "text-gray-700 dark:text-gray-200",
     light: "text-white",
   }[variant];
 
